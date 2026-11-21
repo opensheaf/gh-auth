@@ -1,9 +1,9 @@
 # gh-auth: GitHub sign-in for OpenSheaf pages
 
 A small [Cloudflare Worker](https://developers.cloudflare.com/workers/) that
-lets a page in the browser, such as a deposit tool beside the
-[Explorer](https://opensheaf.org/explorer/), sign its user in with GitHub and
-write to their archive repository.
+lets a page in the browser, such as the
+[OpenSheaf manager](https://manager.opensheaf.org/), sign its user in with
+GitHub and write to their archive repository.
 
 A page cannot do this alone. GitHub's sign-in ends with a request that turns
 a one-time code into a token; that request needs the application's client
@@ -106,8 +106,10 @@ The service answers at `https://opensheaf-gh-auth.<account>.workers.dev`,
 or at a custom domain (`routes` in `wrangler.toml`; the domain must be on
 Cloudflare). Put its `/callback` among the GitHub App's callback URLs.
 
-To allow another page, add its origin to `ALLOWED_ORIGINS` and deploy
-again. Anyone can run their own copy, with their own GitHub App, for their
+The list holds `https://manager.opensheaf.org`, the manager, which has an
+origin of its own so that no other page of the project's sites can receive
+its tokens. To allow another page, add its origin to `ALLOWED_ORIGINS` and
+deploy again. Anyone can run their own copy, with their own GitHub App, for their
 own pages.
 
 ## Using it from a page

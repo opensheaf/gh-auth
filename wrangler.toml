@@ -10,9 +10,10 @@ workers_dev = true
 [vars]
 # The client ID of the GitHub App (public).
 GITHUB_CLIENT_ID = "Iv23lijEGTaTvFTs5To6"
-# Origins whose pages may receive tokens: exact origins, no paths, no
+# Origins whose pages may receive tokens (the OpenSheaf manager, on an
+# origin of its own): exact origins, no paths, no
 # wildcards, separated by commas or spaces.
-ALLOWED_ORIGINS = "https://opensheaf.org"
+ALLOWED_ORIGINS = "https://manager.opensheaf.org"
 # For an OAuth App only: the scopes to ask for (for example "public_repo").
 # Leave unset for a GitHub App.
 # SCOPE = ""
