@@ -45,6 +45,15 @@ Security properties:
 - `state` (checked against a `__Host-` cookie, `HttpOnly`, `Secure`,
   `SameSite=Lax`) ties the callback to a sign-in started in the same
   browser; PKCE ties the code to it as well.
+- The cookie is signed (HMAC-SHA256, under a key derived from the client
+  secret) and carries its own expiry, so the service reads back only
+  cookies it wrote in the last ten minutes. No further secret is needed;
+  a new client secret ends the sign-ins in progress.
+- `/login` must be opened as a window: when the browser sends `Sec-Fetch-*`
+  headers, they must say `Sec-Fetch-Mode: navigate` and
+  `Sec-Fetch-Dest: document`, which refuses it in a frame or from a
+  script. Browsers that send no such headers (Safari before 16.4, older
+  browsers) are let through, since the other checks do not depend on them.
 - Answers are `no-store`; the result page has a strict content security
   policy.
 

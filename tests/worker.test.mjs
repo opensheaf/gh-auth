@@ -128,6 +128,63 @@ test("callback after an installation says so and does not call GitHub", async ()
   assert.equal(calls.length, 0);
 });
 
+test("callback refuses a cookie not signed by the service", async () => {
+  const { location, cookie } = await startLogin("http://localhost:8000");
+  const state = location.searchParams.get("state");
+  const [name, value] = cookie.split("=");
+  const [payload, mac] = value.split(".");
+  // The same flow with another origin from the list, and the old signature.
+  const flow = JSON.parse(Buffer.from(payload, "base64url").toString());
+  const forged = Buffer.from(JSON.stringify({ ...flow, origin: PAGE }))
+    .toString("base64url");
+  for (const c of [`${name}=${forged}.${mac}`, `${name}=${forged}`,
+                   `${name}=${payload}`, `${name}=${payload}.${mac}x`,
+                   `${name}=${payload}.${mac}.${mac}`]) {
+    const r = await get(`/callback?code=abc&state=${state}`, { Cookie: c });
+    assert.equal(r.status, 400, c);
+  }
+  // A cookie signed under another client secret.
+  const other = await worker.fetch(new Request(SERVICE + "/login?origin=" +
+    encodeURIComponent(PAGE)), { ...env, GITHUB_CLIENT_SECRET: "other" });
+  const s2 = new URL(other.headers.get("Location")).searchParams.get("state");
+  const c2 = other.headers.get("Set-Cookie").split(";")[0];
+  assert.equal((await get(`/callback?code=abc&state=${s2}`, { Cookie: c2 })).status, 400);
+  assert.equal(calls.length, 0);
+});
+
+test("callback refuses an expired flow cookie", async () => {
+  const { location, cookie } = await startLogin();
+  const state = location.searchParams.get("state");
+  const realNow = Date.now;
+  Date.now = () => realNow() + 601 * 1000;
+  try {
+    const r = await get(`/callback?code=abc&state=${state}`, { Cookie: cookie });
+    assert.equal(r.status, 400);
+  } finally { Date.now = realNow; }
+  assert.equal(calls.length, 0);
+});
+
+test("login accepts a navigation and browsers without Sec-Fetch headers", async () => {
+  const path = "/login?origin=" + encodeURIComponent(PAGE);
+  assert.equal((await get(path, { "Sec-Fetch-Mode": "navigate",
+                                  "Sec-Fetch-Dest": "document",
+                                  "Sec-Fetch-Site": "cross-site" })).status, 302);
+  assert.equal((await get(path)).status, 302);
+});
+
+test("login refuses frames and scripts", async () => {
+  const path = "/login?origin=" + encodeURIComponent(PAGE);
+  for (const h of [{ "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe" },
+                   { "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty" },
+                   { "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image" },
+                   { "Sec-Fetch-Mode": "cors" },
+                   { "Sec-Fetch-Dest": "iframe" }]) {
+    const r = await get(path, h);
+    assert.equal(r.status, 403, JSON.stringify(h));
+    assert.equal(r.headers.get("Set-Cookie"), null);
+  }
+});
+
 test("callback with a wrong state does not call GitHub", async () => {
   const { cookie } = await startLogin();
   const r = await get(`/callback?code=abc&state=wrong`, { Cookie: cookie });

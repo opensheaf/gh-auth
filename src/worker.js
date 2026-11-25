@@ -29,7 +29,7 @@ export default {
     const url = new URL(request.url);
     try {
       if (url.pathname === "/login" && request.method === "GET")
-        return login(url, env);
+        return await login(request, url, env);
       if (url.pathname === "/callback" && request.method === "GET")
         return await callback(request, url, env);
       if (url.pathname === "/refresh")
@@ -64,8 +64,10 @@ function configured(env) {
 
 // --- /login ----------------------------------------------------------------
 
-async function login(url, env) {
+async function login(request, url, env) {
   if (!configured(env)) return text("Service not configured\n", 500);
+  if (!navigation(request))
+    return text("Open this address in a window, not in a frame or a script.\n", 403);
   const origin = allowedOrigin(url.searchParams.get("origin"), env);
   if (!origin) return text("This page is not allowed to sign in here.\n", 403);
 
@@ -82,8 +84,8 @@ async function login(url, env) {
   authorize.searchParams.set("allow_signup", "true");
   if (env.SCOPE) authorize.searchParams.set("scope", env.SCOPE);
 
-  const flow = base64url(new TextEncoder().encode(
-    JSON.stringify({ state, verifier, origin })));
+  const flow = await sealFlow(env, { state, verifier, origin,
+                                     exp: now() + FLOW_SECONDS });
   return new Response(null, {
     status: 302,
     headers: {
@@ -100,7 +102,7 @@ async function login(url, env) {
 
 async function callback(request, url, env) {
   if (!configured(env)) return text("Service not configured\n", 500);
-  const flow = readFlow(request);
+  const flow = await readFlow(request, env);
   // GitHub comes here after an installation of the app when the app asks
   // for authorisation during installation, or has this address as its
   // setup URL; no sign-in was started, so there is nothing to finish.
@@ -137,15 +139,61 @@ async function callback(request, url, env) {
   return reply(result);
 }
 
-function readFlow(request) {
+// /login must be opened as a top-level window (the popup). Browsers say how
+// a request was made in the Sec-Fetch-* headers; when they are present they
+// must describe a navigation to a document, which refuses /login in a frame
+// (Sec-Fetch-Dest: iframe) or from a script (Sec-Fetch-Mode: cors or
+// no-cors). Browsers that send no such headers (Safari before 16.4, other
+// old browsers) are let through: refusing them would lock their users out,
+// and the other checks (the origin list, the cookie, state, PKCE, and
+// postMessage restricted to the page's origin) do not depend on these
+// headers. A client other than a browser can send any headers it likes, so
+// they are no defence against it, and are not meant to be.
+function navigation(request) {
+  const mode = request.headers.get("Sec-Fetch-Mode");
+  const dest = request.headers.get("Sec-Fetch-Dest");
+  return (mode === null || mode === "navigate") &&
+         (dest === null || dest === "document");
+}
+
+// The flow cookie holds state, the PKCE verifier, the page's origin and an
+// expiry time, signed with HMAC-SHA256 under a key derived from the client
+// secret (HKDF), so that the service reads back only cookies it wrote, and
+// not after they expire, whatever the browser does with Max-Age. A change of
+// the client secret ends the sign-ins in progress, which is harmless.
+async function flowKey(env) {
+  const secret = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(env.GITHUB_CLIENT_SECRET), "HKDF", false,
+    ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0),
+      info: new TextEncoder().encode("opensheaf-gh-auth flow cookie") },
+    secret, { name: "HMAC", hash: "SHA-256", length: 256 }, false,
+    ["sign", "verify"]);
+}
+
+async function sealFlow(env, flow) {
+  const payload = base64url(new TextEncoder().encode(JSON.stringify(flow)));
+  const mac = await crypto.subtle.sign("HMAC", await flowKey(env),
+                                       new TextEncoder().encode(payload));
+  return payload + "." + base64url(new Uint8Array(mac));
+}
+
+async function readFlow(request, env) {
   const header = request.headers.get("Cookie") || "";
   for (const part of header.split(";")) {
     const [name, ...rest] = part.trim().split("=");
     if (name !== COOKIE) continue;
     try {
-      const flow = JSON.parse(new TextDecoder().decode(fromBase64url(rest.join("="))));
+      const [payload, mac, extra] = rest.join("=").split(".");
+      if (!payload || !mac || extra !== undefined) continue;
+      if (!await crypto.subtle.verify("HMAC", await flowKey(env), fromBase64url(mac),
+                                      new TextEncoder().encode(payload)))
+        continue;
+      const flow = JSON.parse(new TextDecoder().decode(fromBase64url(payload)));
       if (typeof flow.state === "string" && typeof flow.verifier === "string" &&
-          typeof flow.origin === "string")
+          typeof flow.origin === "string" && typeof flow.exp === "number" &&
+          flow.exp > now())
         return flow;
     } catch (e) { /* ignore a malformed cookie */ }
   }
@@ -289,6 +337,10 @@ function json(value, status = 200, headers = {}) {
                "Cache-Control": "no-store",
                "X-Content-Type-Options": "nosniff", ...headers },
   });
+}
+
+function now() {
+  return Math.floor(Date.now() / 1000);
 }
 
 function randomString(bytes) {
