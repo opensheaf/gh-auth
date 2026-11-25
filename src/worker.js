@@ -10,6 +10,7 @@
 //   GET  /callback                     GitHub returns here; the token is
 //                                      posted to the page that opened the popup
 //   POST /refresh                      renew an expiring token (GitHub Apps)
+//   POST /revoke                       revoke the user's tokens (sign-out)
 //
 // Settings (see wrangler.toml and README.md):
 //   GITHUB_CLIENT_ID      variable
@@ -20,6 +21,7 @@
 //                         for a GitHub App, whose permissions are its own
 
 const GITHUB = "https://github.com";
+const GITHUB_API = "https://api.github.com";
 const COOKIE = "__Host-gh-auth";
 const FLOW_SECONDS = 600;
 const MESSAGE_TYPE = "opensheaf-gh-auth";
@@ -34,6 +36,8 @@ export default {
         return await callback(request, url, env);
       if (url.pathname === "/refresh")
         return await refresh(request, env);
+      if (url.pathname === "/revoke")
+        return await revoke(request, env);
       if (url.pathname === "/" && request.method === "GET")
         return text("opensheaf/gh-auth: GitHub sign-in for OpenSheaf pages.\n" +
                     "See https://github.com/opensheaf/gh-auth\n");
@@ -245,27 +249,43 @@ function resultPage(origin, message) {
 
 // --- /refresh --------------------------------------------------------------
 
-async function refresh(request, env) {
+// /refresh and /revoke take cross-origin POST requests from the pages of
+// ALLOWED_ORIGINS. The check rests on the Origin header alone, which
+// browsers set and pages cannot change; it keeps other pages from using the
+// service, but not a program outside a browser, which can send any Origin.
+// Returns { response } to send at once, or { cors, body } to go on with.
+async function crossOrigin(request, env) {
   const origin = allowedOrigin(request.headers.get("Origin"), env);
-  if (!origin) return text("Origin not allowed\n", 403);
+  if (!origin) return { response: text("Origin not allowed\n", 403) };
   const cors = {
     "Access-Control-Allow-Origin": origin,
     "Vary": "Origin",
   };
   if (request.method === "OPTIONS")
-    return new Response(null, {
+    return { response: new Response(null, {
       status: 204,
       headers: { ...cors,
                  "Access-Control-Allow-Methods": "POST",
                  "Access-Control-Allow-Headers": "Content-Type",
                  "Access-Control-Max-Age": "86400" },
-    });
-  if (request.method !== "POST") return text("Method not allowed\n", 405, cors);
-  if (!configured(env)) return json({ error: "not_configured" }, 500, cors);
-
+    }) };
+  if (request.method !== "POST")
+    return { response: text("Method not allowed\n", 405, cors) };
+  if (!configured(env))
+    return { response: json({ error: "not_configured" }, 500, cors) };
   let body;
   try { body = await request.json(); } catch (e) { body = null; }
-  const token = body && body.refresh_token;
+  if (!body || typeof body !== "object" || Array.isArray(body))
+    return { response: json({ error: "invalid_request",
+                              error_description: "The body is not a JSON object." },
+                            400, cors) };
+  return { cors, body };
+}
+
+async function refresh(request, env) {
+  const { response, cors, body } = await crossOrigin(request, env);
+  if (response) return response;
+  const token = body.refresh_token;
   if (typeof token !== "string" || !token)
     return json({ error: "invalid_request",
                   error_description: "refresh_token is missing." }, 400, cors);
@@ -275,6 +295,84 @@ async function refresh(request, env) {
     refresh_token: token,
   });
   return json(result, result.error ? 400 : 200, cors);
+}
+
+// --- /revoke ---------------------------------------------------------------
+
+// Signs the user out at GitHub: body { access_token?, refresh_token? }, at
+// least one of them. The service deletes the user's authorisation of the
+// application (DELETE /applications/{client_id}/grant), which removes every
+// token of the application for that user, refresh tokens included, and not
+// only the one given (DELETE .../token removes the access token and is not
+// documented to end its refresh token, and GitHub documents no way to
+// revoke a refresh token by itself). The user
+// is then signed out of the application everywhere, and GitHub asks for the
+// authorisation again at the next sign-in; the installation of the app on
+// their repositories stays. Both endpoints take an access token only, so a
+// refresh token alone (or with an expired access token) is first exchanged
+// for a fresh access token, which also ends the old pair.
+//
+// 204 once no token given is valid any longer, including when GitHub says
+// they were invalid already; 400 for a malformed body; 403 for an origin
+// not in the list; 502 with { error, error_description } when GitHub could
+// not be reached or answered otherwise, in which case the tokens may still
+// be valid.
+async function revoke(request, env) {
+  const { response, cors, body } = await crossOrigin(request, env);
+  if (response) return response;
+  const access = body.access_token, refreshToken = body.refresh_token;
+  const given = (t) => typeof t === "string" && t !== "";
+  const badType = (t) => t !== undefined && t !== null && !given(t);
+  if ((!given(access) && !given(refreshToken)) || badType(access) ||
+      badType(refreshToken))
+    return json({ error: "invalid_request",
+                  error_description: "access_token or refresh_token is missing." },
+                400, cors);
+  const done = () => new Response(null, { status: 204, headers: {
+    ...cors, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
+  const failed = (e) => json(e, 502, cors);
+
+  if (given(access)) {
+    const r = await deleteGrant(env, access);
+    if (r.error) return failed(r);
+    if (r.revoked || !given(refreshToken)) return done();
+  }
+  // The access token was missing or no longer valid: use the refresh token.
+  const t = await tokenRequest(env, { grant_type: "refresh_token",
+                                      refresh_token: refreshToken });
+  if (t.error === "github_unreachable" || t.error === "github_error")
+    return failed(t);
+  if (t.error) return done();         // the refresh token is no longer valid
+  const r = await deleteGrant(env, t.access_token);
+  return r.error ? failed(r) : done();
+}
+
+// DELETE /applications/{client_id}/grant, with the client ID and secret.
+// Returns { revoked: true } (204), { revoked: false } when GitHub does not
+// know the token (404, 422), or { error, error_description }.
+async function deleteGrant(env, accessToken) {
+  let response;
+  try {
+    response = await fetch(GITHUB_API + "/applications/" +
+                           encodeURIComponent(env.GITHUB_CLIENT_ID) + "/grant", {
+      method: "DELETE",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: "Basic " + btoa(env.GITHUB_CLIENT_ID + ":" +
+                                       env.GITHUB_CLIENT_SECRET),
+        "Content-Type": "application/json",
+        "User-Agent": "opensheaf-gh-auth",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+      body: JSON.stringify({ access_token: accessToken }),
+    });
+  } catch (e) {
+    return { error: "github_unreachable", error_description: "GitHub could not be reached." };
+  }
+  if (response.status === 204) return { revoked: true };
+  if (response.status === 404 || response.status === 422) return { revoked: false };
+  return { error: "github_error",
+           error_description: `GitHub answered with status ${response.status}.` };
 }
 
 // --- GitHub's token endpoint -----------------------------------------------

@@ -31,6 +31,8 @@ should keep offering it.
 4. Tokens of GitHub Apps expire after eight hours; the page renews them with
    `POST /refresh` (a cross-origin request, allowed for the same origins),
    which again needs the secret.
+5. To sign out, the page sends its tokens to `POST /revoke`, which revokes
+   them at GitHub (see below).
 
 The token then goes from the page straight to GitHub's API; it never passes
 through the service again.
@@ -54,8 +56,55 @@ Security properties:
   `Sec-Fetch-Dest: document`, which refuses it in a frame or from a
   script. Browsers that send no such headers (Safari before 16.4, older
   browsers) are let through, since the other checks do not depend on them.
-- Answers are `no-store`; the result page has a strict content security
-  policy.
+- Answers are `no-store` and `nosniff`; the result page has a strict
+  content security policy. Answers name only origins from the list, never
+  the origin a request gave.
+
+What the origin check does not do: `/refresh` and `/revoke` rely on the
+`Origin` header alone. Browsers set it and pages cannot change it, so it
+keeps pages at other origins from using the service; a program outside a
+browser can send any `Origin` it likes. Anyone who holds a refresh token
+can therefore renew it through the service (they need the client secret
+for that, and the service supplies it). A stolen refresh token gives
+rolling access, each renewal yielding a new access token and a new refresh
+token, until it expires (six months after it was issued) or is revoked:
+with `/revoke`, by the author revoking the app's authorisation on GitHub
+(Settings -> Applications -> Authorized GitHub Apps), or by a new client
+secret. Pages should therefore keep refresh tokens in memory and revoke
+them at sign-out.
+
+## Revoking tokens
+
+`POST /revoke`, cross-origin from an allowed origin as `/refresh`:
+
+```
+POST /revoke
+Content-Type: application/json
+
+{"access_token": "ghu_...", "refresh_token": "ghr_..."}
+```
+
+Either token may be absent, not both. The service deletes the user's
+authorisation of the app (`DELETE /applications/{client_id}/grant`, with
+the client ID and secret), which removes every token of the app for that
+user, refresh tokens included. Revoking the access token alone
+(`DELETE /applications/{client_id}/token`) is not documented to end the
+refresh token, and GitHub offers no way to revoke a refresh token by
+itself; both
+endpoints take an access token, so a refresh token alone, or with an
+expired access token, is first exchanged for a fresh access token (which
+also ends the old pair), and that one is used. The user is thus signed out
+of the app on every device, and GitHub asks them to authorise it again at
+the next sign-in; the app stays installed on their repositories.
+
+Answers: `204` once the tokens given are no longer valid, including when
+GitHub says they were invalid already; `400` with
+`{"error": "invalid_request", ...}` for a body that is not a JSON object
+with at least one token; `403` for an origin not in the list; `502` with
+`{"error": "github_error" | "github_unreachable", ...}` when GitHub
+failed, in which case the tokens may still be valid. A page should forget
+its tokens whatever the answer, and treat a `404` as a deployment without
+`/revoke`.
 
 ## The GitHub App
 
@@ -126,7 +175,7 @@ own pages.
 `client/gh-auth.js` is a small module with the browser side:
 
 ```js
-import { signIn, refresh } from "./gh-auth.js";
+import { signIn, refresh, revoke } from "./gh-auth.js";
 
 const service = "https://opensheaf-gh-auth.example.workers.dev";
 button.onclick = async () => {               // a click, or the popup is blocked
@@ -136,6 +185,8 @@ button.onclick = async () => {               // a click, or the popup is blocked
   //     Authorization: Bearer <auth.access_token>
   // before auth.expires_at:
   //     auth = await refresh(service, auth.refresh_token)
+  // to sign out:
+  //     await revoke(service, auth); auth = null;
 };
 ```
 

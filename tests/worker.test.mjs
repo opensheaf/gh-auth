@@ -24,9 +24,11 @@ beforeEach(() => {
     refresh_token_expires_in: 15897600,
   });
   globalThis.fetch = async (url, init) => {
+    const json = init.headers["Content-Type"] === "application/json";
     calls.push({ url: String(url), init,
-                 body: Object.fromEntries(new URLSearchParams(String(init.body))) });
-    return githubAnswer();
+                 body: json ? JSON.parse(init.body)
+                            : Object.fromEntries(new URLSearchParams(String(init.body))) });
+    return githubAnswer(String(url), init);
   };
 });
 
@@ -222,8 +224,8 @@ test("the result page cannot be broken out of by GitHub's text", async () => {
   assert.equal(html.match(/<\/script>/g).length, 1);
 });
 
-const post = (body, origin = PAGE, method = "POST") =>
-  worker.fetch(new Request(SERVICE + "/refresh", {
+const post = (body, origin = PAGE, method = "POST", path = "/refresh") =>
+  worker.fetch(new Request(SERVICE + path, {
     method, headers: { Origin: origin, "Content-Type": "application/json" },
     body: method === "POST" ? JSON.stringify(body) : undefined,
   }), env);
@@ -275,4 +277,103 @@ test("unconfigured service refuses to start", async () => {
     new Request(SERVICE + "/login?origin=" + encodeURIComponent(PAGE)),
     { ALLOWED_ORIGINS: PAGE });
   assert.equal(r.status, 500);
+});
+
+const GRANT = "https://api.github.com/applications/Iv1.client/grant";
+const TOKEN = "https://github.com/login/oauth/access_token";
+const revoke = (body, origin = PAGE, method = "POST") =>
+  post(body, origin, method, "/revoke");
+
+// GitHub as a stub: the grant endpoint answers grantStatus(token); the token
+// endpoint renews any refresh token in `live`.
+function stubRevocation(grantStatus, live = ["ghr_live"]) {
+  githubAnswer = (url, init) => {
+    if (url === GRANT) {
+      const token = JSON.parse(init.body).access_token;
+      return new Response(null, { status: grantStatus(token) });
+    }
+    const p = new URLSearchParams(String(init.body));
+    return live.includes(p.get("refresh_token"))
+      ? Response.json({ access_token: "ghu_fresh", refresh_token: "ghr_next" })
+      : Response.json({ error: "bad_refresh_token" });
+  };
+}
+
+test("revoke deletes the grant with the access token", async () => {
+  stubRevocation(() => 204);
+  const r = await revoke({ access_token: "ghu_a", refresh_token: "ghr_live" });
+  assert.equal(r.status, 204);
+  assert.equal(r.headers.get("Access-Control-Allow-Origin"), PAGE);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, GRANT);
+  assert.equal(calls[0].init.method, "DELETE");
+  assert.equal(calls[0].init.headers.Authorization,
+               "Basic " + Buffer.from("Iv1.client:secret").toString("base64"));
+  assert.deepEqual(calls[0].body, { access_token: "ghu_a" });
+});
+
+test("revoke with a refresh token alone renews it, then deletes the grant", async () => {
+  stubRevocation((t) => t === "ghu_fresh" ? 204 : 404);
+  const r = await revoke({ refresh_token: "ghr_live" });
+  assert.equal(r.status, 204);
+  assert.deepEqual(calls.map((c) => c.url), [TOKEN, GRANT]);
+  assert.equal(calls[0].body.grant_type, "refresh_token");
+  assert.equal(calls[0].body.refresh_token, "ghr_live");
+  assert.deepEqual(calls[1].body, { access_token: "ghu_fresh" });
+});
+
+test("revoke falls back on the refresh token when the access token has expired", async () => {
+  for (const status of [404, 422]) {
+    calls = [];
+    stubRevocation((t) => t === "ghu_fresh" ? 204 : status);
+    const r = await revoke({ access_token: "ghu_old", refresh_token: "ghr_live" });
+    assert.equal(r.status, 204);
+    assert.deepEqual(calls.map((c) => c.url), [GRANT, TOKEN, GRANT]);
+  }
+});
+
+test("revoke succeeds when the tokens are invalid already", async () => {
+  stubRevocation(() => 404);
+  assert.equal((await revoke({ access_token: "ghu_gone" })).status, 204);
+  assert.equal((await revoke({ refresh_token: "ghr_gone" })).status, 204);
+  assert.equal((await revoke({ access_token: "ghu_gone",
+                               refresh_token: "ghr_gone" })).status, 204);
+});
+
+test("revoke reports GitHub's failures", async () => {
+  stubRevocation(() => 500);
+  let r = await revoke({ access_token: "ghu_a" });
+  assert.equal(r.status, 502);
+  assert.equal((await r.json()).error, "github_error");
+  globalThis.fetch = async () => { throw new Error("down"); };
+  r = await revoke({ refresh_token: "ghr_live" });
+  assert.equal(r.status, 502);
+  assert.equal((await r.json()).error, "github_unreachable");
+});
+
+test("revoke refuses other origins and malformed bodies", async () => {
+  stubRevocation(() => 204);
+  const evil = await revoke({ access_token: "ghu_a" }, "https://evil.example");
+  assert.equal(evil.status, 403);
+  assert.equal(evil.headers.get("Access-Control-Allow-Origin"), null);
+  for (const b of [{}, { access_token: "" }, { access_token: 42 },
+                   { access_token: "ghu_a", refresh_token: ["x"] }, [], "x", null]) {
+    const r = await revoke(b);
+    assert.equal(r.status, 400, JSON.stringify(b));
+    assert.equal(r.headers.get("Access-Control-Allow-Origin"), PAGE);
+  }
+  const bad = await worker.fetch(new Request(SERVICE + "/revoke", {
+    method: "POST", headers: { Origin: PAGE, "Content-Type": "application/json" },
+    body: "{not json" }), env);
+  assert.equal(bad.status, 400);
+  assert.equal(calls.length, 0);
+});
+
+test("revoke answers the preflight and only POST", async () => {
+  const r = await revoke(null, PAGE, "OPTIONS");
+  assert.equal(r.status, 204);
+  assert.equal(r.headers.get("Access-Control-Allow-Origin"), PAGE);
+  assert.equal(r.headers.get("Access-Control-Allow-Methods"), "POST");
+  assert.equal(r.headers.get("Access-Control-Allow-Headers"), "Content-Type");
+  assert.equal((await revoke(null, PAGE, "GET")).status, 405);
 });
