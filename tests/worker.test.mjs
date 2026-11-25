@@ -79,6 +79,13 @@ test("login refuses origins not in the list", async () => {
   assert.equal((await get("/login")).status, 403);
 });
 
+test("a refusal does not repeat the origin asked for", async () => {
+  const r = await get("/login?origin=" + encodeURIComponent("https://evil.example/<b>"));
+  assert.equal(r.status, 403);
+  assert.doesNotMatch(await r.text(), /evil/);
+  assert.equal(r.headers.get("X-Content-Type-Options"), "nosniff");
+});
+
 test("callback exchanges the code and posts the token to the page", async () => {
   const { location, cookie } = await startLogin();
   const state = location.searchParams.get("state");
@@ -180,6 +187,20 @@ test("refresh answers the preflight", async () => {
   assert.equal(r.status, 204);
   assert.equal(r.headers.get("Access-Control-Allow-Origin"), PAGE);
   assert.equal(r.headers.get("Access-Control-Allow-Methods"), "POST");
+});
+
+test("plain and JSON answers are not sniffed", async () => {
+  for (const r of [await get("/"), await get("/nowhere"),
+                   await post({ refresh_token: "x" }), await post({})])
+    assert.equal(r.headers.get("X-Content-Type-Options"), "nosniff");
+});
+
+test("refresh names only an origin from the list", async () => {
+  const r = await post({ refresh_token: "x" }, "https://evil.example");
+  assert.equal(r.status, 403);
+  assert.equal(r.headers.get("Access-Control-Allow-Origin"), null);
+  assert.equal((await post(null, "null", "OPTIONS")).headers
+                 .get("Access-Control-Allow-Origin"), null);
 });
 
 test("refresh refuses other origins and bad requests", async () => {

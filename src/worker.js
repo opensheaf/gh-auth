@@ -50,8 +50,12 @@ function allowedOrigins(env) {
   return new Set((env.ALLOWED_ORIGINS || "").split(/[\s,]+/).filter(Boolean));
 }
 
-function isAllowed(origin, env) {
-  return typeof origin === "string" && allowedOrigins(env).has(origin);
+// The allowed origin equal to the one given, taken from the list, or null.
+// Answers name only origins from the list, never the text of a request.
+function allowedOrigin(origin, env) {
+  if (typeof origin !== "string") return null;
+  for (const o of allowedOrigins(env)) if (o === origin) return o;
+  return null;
 }
 
 function configured(env) {
@@ -62,10 +66,8 @@ function configured(env) {
 
 async function login(url, env) {
   if (!configured(env)) return text("Service not configured\n", 500);
-  const origin = url.searchParams.get("origin");
-  if (!isAllowed(origin, env))
-    return text("This page is not allowed to sign in here: " +
-                String(origin) + "\n", 403);
+  const origin = allowedOrigin(url.searchParams.get("origin"), env);
+  if (!origin) return text("This page is not allowed to sign in here.\n", 403);
 
   const state = randomString(32);
   const verifier = randomString(48);
@@ -105,12 +107,13 @@ async function callback(request, url, env) {
   if (!flow && url.searchParams.has("installation_id"))
     return text("The app is installed. Close this window and sign in " +
                 "from the page you were using.\n");
-  if (!flow || !isAllowed(flow.origin, env))
+  const origin = flow && allowedOrigin(flow.origin, env);
+  if (!origin)
     return text("The sign-in expired or was started elsewhere. " +
                 "Close this window and try again.\n", 400);
 
   // From here on the result goes back to the page, which may show it.
-  const reply = (message) => resultPage(flow.origin, message);
+  const reply = (message) => resultPage(origin, message);
 
   const state = url.searchParams.get("state");
   if (!state || !timingSafeEqual(state, flow.state))
@@ -195,8 +198,8 @@ function resultPage(origin, message) {
 // --- /refresh --------------------------------------------------------------
 
 async function refresh(request, env) {
-  const origin = request.headers.get("Origin");
-  if (!isAllowed(origin, env)) return text("Origin not allowed\n", 403);
+  const origin = allowedOrigin(request.headers.get("Origin"), env);
+  if (!origin) return text("Origin not allowed\n", 403);
   const cors = {
     "Access-Control-Allow-Origin": origin,
     "Vary": "Origin",
@@ -274,7 +277,8 @@ function text(body, status = 200, headers = {}) {
   return new Response(body, {
     status,
     headers: { "Content-Type": "text/plain; charset=utf-8",
-               "Cache-Control": "no-store", ...headers },
+               "Cache-Control": "no-store",
+               "X-Content-Type-Options": "nosniff", ...headers },
   });
 }
 
@@ -282,7 +286,8 @@ function json(value, status = 200, headers = {}) {
   return new Response(JSON.stringify(value), {
     status,
     headers: { "Content-Type": "application/json",
-               "Cache-Control": "no-store", ...headers },
+               "Cache-Control": "no-store",
+               "X-Content-Type-Options": "nosniff", ...headers },
   });
 }
 

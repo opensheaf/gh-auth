@@ -3,6 +3,9 @@ name = "opensheaf-gh-auth"
 main = "src/worker.js"
 compatibility_date = "2026-10-01"
 workers_dev = true
+# No preview addresses for uploaded versions: the service answers only at
+# the addresses above, which are the callback URLs of the GitHub App.
+preview_urls = false
 
 # A custom domain, once the zone is on Cloudflare:
 # routes = [{ pattern = "auth.opensheaf.org", custom_domain = true }]
