@@ -94,9 +94,9 @@ itself; both
 endpoints take an access token, so a refresh token alone, or with an
 expired access token, is first exchanged for a fresh access token (which
 also ends the old pair), and that one is used. The user is thus signed out
-of the app on every device; the app stays installed on their repositories,
-and a user who installed it on their own account is authorised again at the
-next sign-in without being asked (seen on the deployed worker).
+of the app on every device, and GitHub may ask them to authorise it again
+at the next sign-in (seen both ways on the deployed worker); the app stays
+installed on their repositories.
 
 Answers: `204` once the tokens given are no longer valid, including when
 GitHub says they were invalid already; `400` with
